@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.Rect
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
@@ -15,6 +16,7 @@ import android.hardware.camera2.CaptureRequest
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
@@ -25,7 +27,6 @@ import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
-import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
@@ -33,19 +34,23 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.Spinner
 import android.widget.TextView
+import org.json.JSONArray
+import org.json.JSONObject
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.URLDecoder
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 
 private const val PORT = 8080
 
-/** One connected viewer (OBS). */
+/** One connected viewer (OBS or the PC control panel). */
 class StreamClient(val socket: Socket) {
     val queue = ArrayBlockingQueue<ByteArray>(240)
     @Volatile var needKey = true
@@ -95,7 +100,15 @@ class AspectSurfaceView(context: Context) : SurfaceView(context) {
 
 class MainActivity : Activity() {
 
-    private class CamInfo(val id: String, val label: String, val chars: CameraCharacteristics)
+    private class CamInfo(
+        val id: String,
+        val label: String,
+        val chars: CameraCharacteristics,
+        val sizes: List<Size>,
+        val fps: Map<Size, List<Int>>,
+        val zoomMin: Float,
+        val zoomMax: Float
+    )
 
     private lateinit var camManager: CameraManager
     private val cams = ArrayList<CamInfo>()
@@ -107,20 +120,34 @@ class MainActivity : Activity() {
     private lateinit var resSpinner: Spinner
     private lateinit var fpsSpinner: Spinner
     private lateinit var bitrateSpinner: Spinner
+    private lateinit var zoomLabel: TextView
+    private lateinit var zoomBar: SeekBar
     private lateinit var startButton: Button
     private lateinit var statusView: TextView
     private lateinit var previewView: AspectSurfaceView
 
     @Volatile private var previewReady = false
     @Volatile private var streaming = false
+    @Volatile private var lastMessage = ""
+    @Volatile private var liveFps = 0.0
+    @Volatile private var liveMbps = 0.0
+    @Volatile private var zoom = 1f
+    @Volatile private var curCamId = ""
+    @Volatile private var curW = 0
+    @Volatile private var curH = 0
+    @Volatile private var curFps = 0
+    @Volatile private var curMbps = 0
 
     private val camThread = HandlerThread("camera").also { it.start() }
     private val camHandler = Handler(camThread.looper)
     private var device: CameraDevice? = null
     private var session: CameraCaptureSession? = null
+    private var reqBuilder: CaptureRequest.Builder? = null
+    private var activeCam: CamInfo? = null
     private var codec: MediaCodec? = null
     private var encoderSurface: Surface? = null
     private var encoderThread: Thread? = null
+    private val zoomLock = Any()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -159,6 +186,25 @@ class MainActivity : Activity() {
 
         setItems(bitrateSpinner, bitrateOptions.map { "$it Mbps" }, bitrateOptions.indexOf(16))
 
+        zoomLabel = TextView(this).apply {
+            setTextColor(0xFFBBBBBB.toInt())
+            textSize = 13f
+            setPadding(0, dp(10), 0, 0)
+            text = "Zoom 1.0x"
+        }
+        zoomBar = SeekBar(this).apply {
+            max = 1000
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar, progress: Int, fromUser: Boolean) {
+                    if (!fromUser) return
+                    val cam = activeCam ?: cams.getOrNull(camSpinner.selectedItemPosition) ?: return
+                    setZoom(cam.zoomMin + (cam.zoomMax - cam.zoomMin) * progress / 1000f)
+                }
+                override fun onStartTrackingTouch(sb: SeekBar) {}
+                override fun onStopTrackingTouch(sb: SeekBar) {}
+            })
+        }
+
         startButton = Button(this).apply {
             text = "Bắt đầu"
             setOnClickListener { if (streaming) stopStreaming() else startStreaming() }
@@ -167,7 +213,7 @@ class MainActivity : Activity() {
             setTextColor(0xFFFFFFFF.toInt())
             textSize = 14f
             setPadding(0, dp(12), 0, 0)
-            text = "Chọn thông số rồi bấm Bắt đầu."
+            text = "Chọn thông số rồi bấm Bắt đầu, hoặc điều khiển từ máy tính."
         }
         val help = TextView(this).apply {
             setTextColor(0xFF888888.toInt())
@@ -184,6 +230,7 @@ class MainActivity : Activity() {
             addView(label("Độ phân giải")); addView(resSpinner)
             addView(label("Tốc độ khung hình (fps)")); addView(fpsSpinner)
             addView(label("Bitrate")); addView(bitrateSpinner)
+            addView(zoomLabel); addView(zoomBar)
             addView(startButton, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(16) })
             addView(statusView)
             addView(help)
@@ -219,9 +266,52 @@ class MainActivity : Activity() {
         sp.setSelection(selected.coerceIn(0, maxOf(0, items.size - 1)))
     }
 
-    private fun status(msg: String) = runOnUiThread { statusView.text = msg }
+    private fun status(msg: String) {
+        lastMessage = msg
+        runOnUiThread { statusView.text = msg }
+    }
+
+    private fun updateZoomUi() {
+        val cam = activeCam ?: cams.getOrNull(camSpinner.selectedItemPosition) ?: return
+        zoomLabel.text = String.format("Zoom %.1fx", zoom)
+        val span = cam.zoomMax - cam.zoomMin
+        zoomBar.isEnabled = span > 0.01f
+        zoomBar.progress = if (span > 0.01f) ((zoom - cam.zoomMin) / span * 1000f).toInt() else 0
+    }
 
     // ---------------------------------------------------- camera options
+
+    private fun computeSizes(chars: CameraCharacteristics): List<Size> {
+        val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        val all: List<Size> = map?.getOutputSizes(MediaCodec::class.java)?.toList()
+            ?: map?.getOutputSizes(SurfaceTexture::class.java)?.toList()
+            ?: emptyList()
+        val usable = all.filter { it.width in 640..3840 }
+        val wide = usable.filter { it.width * 9 == it.height * 16 }
+        return (if (wide.isNotEmpty()) wide else usable).sortedByDescending { it.width * it.height }
+    }
+
+    private fun computeFps(chars: CameraCharacteristics, size: Size): List<Int> {
+        val ranges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+            ?: emptyArray()
+        var maxFps = 1000
+        try {
+            val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            val d = map?.getOutputMinFrameDuration(MediaCodec::class.java, size) ?: 0L
+            if (d > 0) maxFps = (1_000_000_000.0 / d + 0.5).toInt()
+        } catch (_: Exception) {}
+        val opts = ranges.map { it.upper }.distinct().filter { it in 5..maxFps }.sorted()
+        return if (opts.isEmpty()) listOf(30) else opts
+    }
+
+    private fun computeZoom(chars: CameraCharacteristics): Pair<Float, Float> {
+        if (Build.VERSION.SDK_INT >= 30) {
+            val r = chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+            if (r != null) return Pair(r.lower, minOf(r.upper, 20f))
+        }
+        val max = chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f
+        return Pair(1f, minOf(max, 20f))
+    }
 
     private fun loadCameras() {
         for (id in camManager.cameraIdList) {
@@ -230,12 +320,17 @@ class MainActivity : Activity() {
             if (caps == null ||
                 !caps.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE)
             ) continue
+            val sz = computeSizes(chars)
+            if (sz.isEmpty()) continue
             val facing = when (chars.get(CameraCharacteristics.LENS_FACING)) {
                 CameraCharacteristics.LENS_FACING_BACK -> "sau"
                 CameraCharacteristics.LENS_FACING_FRONT -> "trước"
                 else -> "ngoài"
             }
-            cams.add(CamInfo(id, "Camera $id ($facing)", chars))
+            val fpsMap = HashMap<Size, List<Int>>()
+            for (s in sz) fpsMap[s] = computeFps(chars, s)
+            val (zMin, zMax) = computeZoom(chars)
+            cams.add(CamInfo(id, "Camera $id ($facing)", chars, sz, fpsMap, zMin, zMax))
         }
         cams.sortBy { if (it.label.contains("sau")) 0 else 1 }
         if (cams.isEmpty()) {
@@ -245,39 +340,21 @@ class MainActivity : Activity() {
         setItems(camSpinner, cams.map { it.label }, 0)
     }
 
-    private fun streamMap(c: CameraCharacteristics) =
-        c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-
     private fun onCameraSelected(pos: Int) {
         val cam = cams.getOrNull(pos) ?: return
-        val map = streamMap(cam.chars)
-        val all: List<Size> = map?.getOutputSizes(MediaCodec::class.java)?.toList()
-            ?: map?.getOutputSizes(SurfaceTexture::class.java)?.toList()
-            ?: emptyList()
-        val usable = all.filter { it.width in 640..3840 }
-        val wide = usable.filter { it.width * 9 == it.height * 16 }
-        sizes = (if (wide.isNotEmpty()) wide else usable).sortedByDescending { it.width * it.height }
+        sizes = cam.sizes
         val def = sizes.indexOfFirst { it.width == 1920 && it.height == 1080 }.coerceAtLeast(0)
         setItems(resSpinner, sizes.map { "${it.width}x${it.height}" }, def)
+        zoom = zoom.coerceIn(cam.zoomMin, cam.zoomMax)
+        updateZoomUi()
     }
 
     private fun onResolutionSelected(pos: Int) {
         val cam = cams.getOrNull(camSpinner.selectedItemPosition) ?: return
         val size = sizes.getOrNull(pos) ?: return
         val previous = fpsOptions.getOrNull(fpsSpinner.selectedItemPosition)
-
-        val ranges = cam.chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
-            ?: emptyArray()
-        var maxFps = 1000
-        try {
-            val d = streamMap(cam.chars)?.getOutputMinFrameDuration(MediaCodec::class.java, size) ?: 0L
-            if (d > 0) maxFps = (1_000_000_000.0 / d + 0.5).toInt()
-        } catch (_: Exception) {}
-
-        var opts = ranges.map { it.upper }.distinct().filter { it in 5..maxFps }.sorted()
-        if (opts.isEmpty()) opts = listOf(30)
+        val opts = cam.fps[size] ?: listOf(30)
         fpsOptions = opts
-
         val wanted = if (previous != null && opts.contains(previous)) previous
         else if (opts.contains(30)) 30
         else opts.last()
@@ -290,24 +367,65 @@ class MainActivity : Activity() {
         return ranges.filter { it.upper == fps }.maxByOrNull { it.lower }
     }
 
+    // ------------------------------------------------------------ zoom
+
+    private fun applyZoom(req: CaptureRequest.Builder, cam: CamInfo, z: Float) {
+        if (Build.VERSION.SDK_INT >= 30 &&
+            cam.chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) != null
+        ) {
+            req.set(CaptureRequest.CONTROL_ZOOM_RATIO, z)
+        } else {
+            val r = cam.chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
+            val cw = (r.width() / z).toInt()
+            val ch = (r.height() / z).toInt()
+            val x = r.left + (r.width() - cw) / 2
+            val y = r.top + (r.height() - ch) / 2
+            req.set(CaptureRequest.SCALER_CROP_REGION, Rect(x, y, x + cw, y + ch))
+        }
+    }
+
+    /** Can be called from any thread (phone slider or PC panel). */
+    private fun setZoom(v: Float) {
+        val cam = activeCam ?: cams.firstOrNull() ?: return
+        val z = v.coerceIn(cam.zoomMin, cam.zoomMax)
+        zoom = z
+        synchronized(zoomLock) {
+            val rb = reqBuilder
+            val s = session
+            if (rb != null && s != null) {
+                try {
+                    applyZoom(rb, cam, z)
+                    s.setRepeatingRequest(rb.build(), null, camHandler)
+                } catch (_: Exception) {}
+            }
+        }
+        runOnUiThread { updateZoomUi() }
+    }
+
     // ------------------------------------------------------- streaming
 
-    @SuppressLint("MissingPermission")
     private fun startStreaming() {
+        val cam = cams.getOrNull(camSpinner.selectedItemPosition) ?: return
+        val size = sizes.getOrNull(resSpinner.selectedItemPosition) ?: return
+        val fps = fpsOptions.getOrNull(fpsSpinner.selectedItemPosition) ?: return
+        val mbps = bitrateOptions[bitrateSpinner.selectedItemPosition]
+        beginStream(cam, size, fps, mbps)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun beginStream(cam: CamInfo, size: Size, fps: Int, mbps: Int) {
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.CAMERA), 1)
             return
         }
         if (!previewReady || !previewView.holder.surface.isValid) {
-            status("Khung xem trước chưa sẵn sàng, thử lại sau 1 giây.")
+            status("Khung xem trước chưa sẵn sàng. Hãy mở app và để sáng màn hình.")
             return
         }
-        val cam = cams.getOrNull(camSpinner.selectedItemPosition) ?: return
-        val size = sizes.getOrNull(resSpinner.selectedItemPosition) ?: return
-        val fps = fpsOptions.getOrNull(fpsSpinner.selectedItemPosition) ?: return
-        val mbps = bitrateOptions[bitrateSpinner.selectedItemPosition]
-
         stopStreaming()
+        activeCam = cam
+        curCamId = cam.id; curW = size.width; curH = size.height; curFps = fps; curMbps = mbps
+        zoom = zoom.coerceIn(cam.zoomMin, cam.zoomMax)
         try {
             setupEncoder(size, fps, mbps)
             startButton.text = "Dừng"
@@ -379,11 +497,14 @@ class MainActivity : Activity() {
                     val now = System.nanoTime()
                     if (now - lastTick >= 1_000_000_000L) {
                         val secs = (now - lastTick) / 1e9
-                        val txt = String.format(
-                            "Đang phát %s\n%.1f fps thực tế, %.1f Mbps, %d OBS đang xem",
-                            desc, frames / secs, bytes * 8 / secs / 1e6, Hub.clients.size
+                        liveFps = frames / secs
+                        liveMbps = bytes * 8 / secs / 1e6
+                        status(
+                            String.format(
+                                "Đang phát %s\n%.1f fps thực tế, %.1f Mbps, %d máy đang xem",
+                                desc, liveFps, liveMbps, Hub.clients.size
+                            )
                         )
-                        status(txt)
                         frames = 0; bytes = 0; lastTick = now
                     }
                     val idx = c.dequeueOutputBuffer(info, 10_000)
@@ -430,7 +551,12 @@ class MainActivity : Activity() {
                         req.addTarget(prev)
                         fpsRange(cam, fps)?.let { req.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
                         req.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
-                        s.setRepeatingRequest(req.build(), null, camHandler)
+                        synchronized(zoomLock) {
+                            applyZoom(req, cam, zoom)
+                            reqBuilder = req
+                            s.setRepeatingRequest(req.build(), null, camHandler)
+                        }
+                        runOnUiThread { updateZoomUi() }
                     } catch (e: Exception) {
                         status("Lỗi khi bắt đầu quay: ${e.message}")
                     }
@@ -448,8 +574,13 @@ class MainActivity : Activity() {
 
     private fun stopStreaming() {
         streaming = false
-        try { session?.close() } catch (_: Exception) {}
-        session = null
+        liveFps = 0.0
+        liveMbps = 0.0
+        synchronized(zoomLock) {
+            reqBuilder = null
+            try { session?.close() } catch (_: Exception) {}
+            session = null
+        }
         try { device?.close() } catch (_: Exception) {}
         device = null
         encoderThread?.let { try { it.join(1000) } catch (_: Exception) {} }
@@ -465,6 +596,85 @@ class MainActivity : Activity() {
         Hub.closeAll()
         runOnUiThread { startButton.text = "Bắt đầu" }
     }
+
+    // ------------------------------------------------- remote control API
+
+    private fun ok(): String = JSONObject().put("ok", true).toString()
+    private fun err(m: String): String = JSONObject().put("ok", false).put("error", m).toString()
+
+    private fun statusJson(): String {
+        val o = JSONObject()
+        o.put("ok", true)
+        o.put("streaming", streaming)
+        o.put("clients", Hub.clients.size)
+        o.put("liveFps", liveFps)
+        o.put("liveMbps", liveMbps)
+        o.put("zoom", zoom.toDouble())
+        o.put("message", lastMessage)
+        if (streaming) {
+            o.put(
+                "current", JSONObject()
+                    .put("cam", curCamId).put("w", curW).put("h", curH)
+                    .put("fps", curFps).put("mbps", curMbps)
+            )
+        }
+        val arr = JSONArray()
+        for (c in cams) {
+            val co = JSONObject()
+            co.put("id", c.id)
+            co.put("label", c.label)
+            co.put("zoomMin", c.zoomMin.toDouble())
+            co.put("zoomMax", c.zoomMax.toDouble())
+            val sa = JSONArray()
+            for (s in c.sizes) {
+                sa.put(
+                    JSONObject().put("w", s.width).put("h", s.height)
+                        .put("fps", JSONArray(c.fps[s] ?: listOf(30)))
+                )
+            }
+            co.put("sizes", sa)
+            arr.put(co)
+        }
+        o.put("cameras", arr)
+        o.put("bitrates", JSONArray(bitrateOptions))
+        return o.toString()
+    }
+
+    private fun apiStart(p: Map<String, String>): String {
+        if (cams.isEmpty()) return err("Không có camera")
+        val camId = p["cam"]
+        val cam = if (camId == null) cams[0] else cams.firstOrNull { it.id == camId }
+            ?: return err("Không có camera $camId")
+        val w = p["w"]?.toIntOrNull()
+        val h = p["h"]?.toIntOrNull()
+        val size = cam.sizes.firstOrNull { it.width == w && it.height == h }
+            ?: return err("Độ phân giải không được hỗ trợ")
+        val fps = p["fps"]?.toIntOrNull() ?: 30
+        if (cam.fps[size]?.contains(fps) != true) return err("Camera không hỗ trợ $fps fps ở độ phân giải này")
+        val mbps = p["mbps"]?.toIntOrNull() ?: 16
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            return err("App chưa được cấp quyền camera. Hãy bấm Bắt đầu một lần trên điện thoại.")
+        }
+        if (!previewReady) return err("Điện thoại phải đang mở app và sáng màn hình.")
+        runOnUiThread { beginStream(cam, size, fps, mbps) }
+        return ok()
+    }
+
+    private fun handleApi(path: String, p: Map<String, String>): String =
+        try {
+            when (path) {
+                "/api/status" -> statusJson()
+                "/api/start" -> apiStart(p)
+                "/api/stop" -> { runOnUiThread { stopStreaming() }; ok() }
+                "/api/zoom" -> {
+                    val v = p["v"]?.toFloatOrNull()
+                    if (v == null) err("Thiếu giá trị zoom (v)") else { setZoom(v); ok() }
+                }
+                else -> err("Lệnh không tồn tại")
+            }
+        } catch (e: Exception) {
+            err(e.message ?: "Lỗi")
+        }
 
     // ---------------------------------------------------------- server
 
@@ -489,13 +699,44 @@ class MainActivity : Activity() {
         try {
             socket.tcpNoDelay = true
             val reader = socket.getInputStream().bufferedReader()
+            val requestLine = reader.readLine() ?: return
             while (true) {
                 val line = reader.readLine() ?: return
                 if (line.isEmpty()) break
             }
+            val parts = requestLine.split(" ")
+            val method = parts.getOrNull(0) ?: "GET"
+            val target = parts.getOrNull(1) ?: "/"
+            val path = target.substringBefore('?')
+            val query = target.substringAfter('?', "")
+            val params = HashMap<String, String>()
+            for (kv in query.split("&")) {
+                if (kv.contains("=")) {
+                    params[kv.substringBefore('=')] = URLDecoder.decode(kv.substringAfter('='), "UTF-8")
+                }
+            }
             val out = socket.getOutputStream()
+            val cors = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\n"
+
+            if (method == "OPTIONS") {
+                out.write(("HTTP/1.1 204 No Content\r\n${cors}Content-Length: 0\r\nConnection: close\r\n\r\n").toByteArray())
+                out.flush()
+                return
+            }
+            if (path.startsWith("/api/")) {
+                val body = handleApi(path, params).toByteArray(Charsets.UTF_8)
+                out.write(
+                    ("HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\n$cors" +
+                        "Cache-Control: no-store\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n").toByteArray()
+                )
+                out.write(body)
+                out.flush()
+                return
+            }
+
+            // Anything else is the video stream.
             out.write(
-                ("HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\n" +
+                ("HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\n$cors" +
                     "Cache-Control: no-cache\r\nConnection: close\r\n\r\n").toByteArray()
             )
             out.flush()
