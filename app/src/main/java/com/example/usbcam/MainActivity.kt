@@ -48,7 +48,8 @@ import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 
-private const val PORT = 8080
+private const val PORT = 8080      // HTTP: OBS + PC control panel + API
+private const val RAW_PORT = 8090  // raw TCP transport stream: vMix "Transport Stream over TCP Pull"
 
 /** One connected viewer (OBS or the PC control panel). */
 class StreamClient(val socket: Socket) {
@@ -219,8 +220,9 @@ class MainActivity : Activity() {
             setTextColor(0xFF888888.toInt())
             textSize = 12f
             setPadding(0, dp(16), 0, 0)
-            text = "Máy tính: adb forward tcp:$PORT tcp:$PORT\n" +
-                "OBS: Media Source → http://127.0.0.1:$PORT/  (Input Format: mpegts)"
+            text = "Máy tính: chạy ket-noi.bat (hoặc adb forward tcp:$PORT tcp:$PORT)\n" +
+                "OBS: Media Source → http://127.0.0.1:$PORT/  (Input Format: mpegts)\n" +
+                "vMix: Stream / SRT → Transport Stream over TCP Pull → 127.0.0.1, cổng 9080 (qua ket-noi.bat)"
         }
 
         val panel = LinearLayout(this).apply {
@@ -692,6 +694,38 @@ class MainActivity : Activity() {
                 status("Không mở được cổng $PORT: ${e.message}")
             }
         }.apply { isDaemon = true }.start()
+
+        // Second listener for vMix: sends the transport stream immediately, no HTTP.
+        Thread {
+            try {
+                val server = ServerSocket()
+                server.reuseAddress = true
+                server.bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), RAW_PORT))
+                while (true) {
+                    val client = server.accept()
+                    Thread { serveRaw(client) }.start()
+                }
+            } catch (_: Exception) {
+            }
+        }.apply { isDaemon = true }.start()
+    }
+
+    private fun serveRaw(socket: Socket) {
+        val c = StreamClient(socket)
+        try {
+            socket.tcpNoDelay = true
+            val out = socket.getOutputStream()
+            Hub.clients.add(c)
+            Hub.requestKey?.invoke()
+            while (!socket.isClosed) {
+                val chunk = c.queue.poll(500, TimeUnit.MILLISECONDS) ?: continue
+                out.write(chunk)
+            }
+        } catch (_: Exception) {
+        } finally {
+            Hub.clients.remove(c)
+            try { socket.close() } catch (_: Exception) {}
+        }
     }
 
     private fun serveClient(socket: Socket) {
