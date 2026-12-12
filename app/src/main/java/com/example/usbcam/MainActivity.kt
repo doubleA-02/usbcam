@@ -49,40 +49,8 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 
 private const val PORT = 8080      // HTTP: OBS + PC control panel + API
+private const val RTSP_PORT = 8554 // RTSP: for apps that only accept IP cameras (RTSP)
 private const val RAW_PORT = 8090  // raw TCP transport stream: vMix "Transport Stream over TCP Pull"
-
-/** One connected viewer (OBS or the PC control panel). */
-class StreamClient(val socket: Socket) {
-    val queue = ArrayBlockingQueue<ByteArray>(240)
-    @Volatile var needKey = true
-}
-
-/** Fans encoded video out to every connected client. */
-object Hub {
-    val clients = CopyOnWriteArrayList<StreamClient>()
-    @Volatile var requestKey: (() -> Unit)? = null
-
-    fun publish(data: ByteArray, key: Boolean) {
-        for (c in clients) {
-            if (c.needKey) {
-                if (!key) continue
-                c.needKey = false
-            }
-            if (!c.queue.offer(data)) { // viewer too slow: drop backlog, resume at next key frame
-                c.queue.clear()
-                c.needKey = true
-                requestKey?.invoke()
-            }
-        }
-    }
-
-    fun closeAll() {
-        for (c in clients) {
-            try { c.socket.close() } catch (_: Exception) {}
-        }
-        clients.clear()
-    }
-}
 
 /** A SurfaceView that keeps a 16:9 shape. */
 class AspectSurfaceView(context: Context) : SurfaceView(context) {
@@ -222,7 +190,7 @@ class MainActivity : Activity() {
             setPadding(0, dp(16), 0, 0)
             text = "Máy tính: chạy ket-noi.bat (hoặc adb forward tcp:$PORT tcp:$PORT)\n" +
                 "OBS: Media Source → http://127.0.0.1:$PORT/  (Input Format: mpegts)\n" +
-                "vMix: Stream / SRT → Transport Stream over TCP Pull → 127.0.0.1, cổng 9080 (qua ket-noi.bat)"
+                "Phần mềm live chỉ nhận IP camera: rtsp://127.0.0.1:8554/stream (cổng 8554, 8555... theo ket-noi.bat)"
         }
 
         val panel = LinearLayout(this).apply {
@@ -486,6 +454,7 @@ class MainActivity : Activity() {
 
         val desc = "${size.width}x${size.height} @ $fps fps"
         val mux = TsMuxer()
+        val rtp = RtpPacketizer()
         streaming = true
         encoderThread = Thread {
             val info = MediaCodec.BufferInfo()
@@ -519,11 +488,14 @@ class MainActivity : Activity() {
                         buf.get(data)
                         if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
                             config = data
+                            Hub.setConfig(data)
                         } else {
                             val key = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
                             if (basePts < 0) basePts = info.presentationTimeUs
                             val au = if (key && config != null) config + data else data
-                            Hub.publish(mux.mux(au, info.presentationTimeUs - basePts, key), key)
+                            val pts = info.presentationTimeUs - basePts
+                            Hub.publish(mux.mux(au, pts, key), key)
+                            if (Hub.hasRtp()) Hub.publishRtp(rtp.packetize(au, pts * 9 / 100), key)
                             frames++
                             bytes += data.size
                         }
@@ -595,6 +567,8 @@ class MainActivity : Activity() {
         try { encoderSurface?.release() } catch (_: Exception) {}
         encoderSurface = null
         Hub.requestKey = null
+        Hub.sps = null
+        Hub.pps = null
         Hub.closeAll()
         runOnUiThread { startButton.text = "Bắt đầu" }
     }
@@ -695,7 +669,21 @@ class MainActivity : Activity() {
             }
         }.apply { isDaemon = true }.start()
 
-        // Second listener for vMix: sends the transport stream immediately, no HTTP.
+        // RTSP listener: lets the phone look like an IP camera (rtsp://127.0.0.1:PORT/stream).
+        Thread {
+            try {
+                val server = ServerSocket()
+                server.reuseAddress = true
+                server.bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), RTSP_PORT))
+                while (true) {
+                    val client = server.accept()
+                    Thread { RtspServer.serve(client) }.start()
+                }
+            } catch (_: Exception) {
+            }
+        }.apply { isDaemon = true }.start()
+
+        // Raw TCP transport stream listener (no HTTP).
         Thread {
             try {
                 val server = ServerSocket()
